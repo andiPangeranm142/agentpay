@@ -72,9 +72,9 @@ export function Activity({ config, provider }: Props) {
           <button
             className="btn btn-ghost btn-sm"
             onClick={refresh}
-            disabled={payments.isFetching}
+            disabled={payments.isLoading}
           >
-            {payments.isFetching ? 'Refreshing…' : 'Refresh'}
+            {payments.isLoading ? 'Refreshing…' : 'Refresh'}
           </button>
         </div>
         <div className="big-number">{showData ? `${formatTusd8(spentToday)} tUSD8` : '—'}</div>

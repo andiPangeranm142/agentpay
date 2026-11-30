@@ -183,9 +183,9 @@ export function Payees({ config, provider }: Props) {
             <button
               className="btn btn-ghost btn-sm"
               onClick={refresh}
-              disabled={payeesV3.isFetching || v3Payments.isFetching}
+              disabled={payeesV3.isLoading || v3Payments.isLoading}
             >
-              {payeesV3.isFetching || v3Payments.isFetching ? 'Refreshing…' : 'Refresh'}
+              {payeesV3.isLoading || v3Payments.isLoading ? 'Refreshing…' : 'Refresh'}
             </button>
           )}
         </div>

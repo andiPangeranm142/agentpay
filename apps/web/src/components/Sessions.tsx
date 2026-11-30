@@ -301,9 +301,9 @@ export function Sessions({ config, provider }: Props) {
         <button
           className="btn btn-ghost btn-sm"
           onClick={() => void sessions.refetch()}
-          disabled={sessions.isFetching}
+          disabled={sessions.isLoading}
         >
-          {sessions.isFetching ? 'Refreshing…' : 'Refresh'}
+          {sessions.isLoading ? 'Refreshing…' : 'Refresh'}
         </button>
       </h2>
 
