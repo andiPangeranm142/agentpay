@@ -1,10 +1,52 @@
-import { useQuery } from '@tanstack/react-query';
+import { useRef } from 'react';
+import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import type { Address } from 'viem';
 import type { AppConfig } from '../config';
 import type { VaultDataProvider } from './provider';
+import type { Payment, RegisteredPayee, Session } from './types';
 import { fetchTxFinality, type TxFinalityMap } from './finality';
 
 /** React Query wrappers over the data layer; mock mode needs no wallet. */
+
+/**
+ * Progressive list queries: the provider calls `onProgress` with the
+ * accumulated partial list as each scan chunk lands. The partial list is
+ * written into this query's cache, so the UI renders data as soon as the
+ * first chunk arrives instead of waiting for the whole scan. A run token
+ * drops progress from a superseded fetch (e.g. Refresh pressed
+ * mid-fetch), so stale partials never overwrite newer data. The final
+ * resolved value is always the complete list.
+ */
+function useProgressiveList<T>(
+  queryKey: QueryKey,
+  fetchList: (onProgress: (partial: T[]) => void) => Promise<T[]>,
+  enabled: boolean,
+  refetchInterval: number | false,
+) {
+  const queryClient = useQueryClient();
+  const runRef = useRef(0);
+  return useQuery<T[], Error>({
+    queryKey,
+    queryFn: () => {
+      const run = ++runRef.current;
+      return fetchList((partial) => {
+        if (run === runRef.current) {
+          queryClient.setQueryData(queryKey, partial);
+        }
+      });
+    },
+    enabled,
+    refetchInterval,
+  });
+}
+
+function liveRefetch(provider: VaultDataProvider): number | false {
+  return provider.mode === 'live' ? 30_000 : false;
+}
+
+function listEnabled(provider: VaultDataProvider, owner?: Address): boolean {
+  return provider.mode === 'mock' || !!owner;
+}
 
 export function useVaultBalance(provider: VaultDataProvider, owner?: Address) {
   return useQuery({
@@ -33,79 +75,79 @@ export function useAllowance(provider: VaultDataProvider, owner?: Address) {
 }
 
 export function useSessions(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['sessions', provider.mode, owner],
-    queryFn: () => provider.listSessions(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Session>(
+    ['sessions', provider.mode, owner],
+    (onProgress) => provider.listSessions(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 export function usePayments(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['payments', provider.mode, owner],
-    queryFn: () => provider.listPayments(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Payment>(
+    ['payments', provider.mode, owner],
+    (onProgress) => provider.listPayments(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 // --- v2: Confirmation of Payee ---
 
 export function useRegisteredPayees(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['registeredPayees', provider.mode, owner],
-    queryFn: () => provider.listRegisteredPayees(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<RegisteredPayee>(
+    ['registeredPayees', provider.mode, owner],
+    (onProgress) => provider.listRegisteredPayees(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 export function useV2Sessions(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['v2sessions', provider.mode, owner],
-    queryFn: () => provider.listV2Sessions(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Session>(
+    ['v2sessions', provider.mode, owner],
+    (onProgress) => provider.listV2Sessions(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 export function useV2Payments(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['v2payments', provider.mode, owner],
-    queryFn: () => provider.listV2Payments(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Payment>(
+    ['v2payments', provider.mode, owner],
+    (onProgress) => provider.listV2Payments(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 // --- v3: case-insensitive Confirmation of Payee ---
 
 export function useRegisteredPayeesV3(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['registeredPayeesV3', provider.mode, owner],
-    queryFn: () => provider.listRegisteredPayeesV3(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<RegisteredPayee>(
+    ['registeredPayeesV3', provider.mode, owner],
+    (onProgress) => provider.listRegisteredPayeesV3(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 export function useV3Sessions(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['v3sessions', provider.mode, owner],
-    queryFn: () => provider.listV3Sessions(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Session>(
+    ['v3sessions', provider.mode, owner],
+    (onProgress) => provider.listV3Sessions(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 export function useV3Payments(provider: VaultDataProvider, owner?: Address) {
-  return useQuery({
-    queryKey: ['v3payments', provider.mode, owner],
-    queryFn: () => provider.listV3Payments(owner as Address),
-    enabled: provider.mode === 'mock' || !!owner,
-    refetchInterval: provider.mode === 'live' ? 30_000 : false,
-  });
+  return useProgressiveList<Payment>(
+    ['v3payments', provider.mode, owner],
+    (onProgress) => provider.listV3Payments(owner as Address, onProgress),
+    listEnabled(provider, owner),
+    liveRefetch(provider),
+  );
 }
 
 /**
