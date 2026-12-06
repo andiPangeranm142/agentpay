@@ -210,7 +210,10 @@ h3 { font-size: 1rem; margin: 0; }
 }
 .kv > div:last-child { border-bottom: none; }
 .kv dt { color: var(--muted); flex-shrink: 0; }
-.kv dd { margin: 0; text-align: right; word-break: break-all; }
+/* min-width: 0 lets the value shrink below its longest unbreakable
+   piece (e.g. the Finalized badge) on narrow screens; without it the
+   flex row overflows the card by a few px at 390px. */
+.kv dd { margin: 0; min-width: 0; text-align: right; word-break: break-all; }
 
 /* --- Badges --- */
 .badge {
@@ -219,7 +222,10 @@ h3 { font-size: 1rem; margin: 0; }
   font-weight: 700;
   padding: 3px 10px;
   border-radius: 999px;
-  white-space: nowrap;
+  /* No white-space: nowrap: a long badge (e.g. "Finalized · 1281669
+     confirmations", 218px) must wrap inside a narrow value column
+     instead of pushing the page 4px past the viewport at 390px. */
+  max-width: 100%;
 }
 .badge-ok { background: var(--ok-soft); color: var(--ok); }
 .badge-warn { background: var(--warn-soft); color: var(--warn); }
