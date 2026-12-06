@@ -1,8 +1,10 @@
 import {
   createPublicClient,
+  decodeEventLog,
   http,
   parseAbiItem,
   parseUnits,
+  type AbiEvent,
   type Address,
   type PublicClient,
 } from 'viem';
@@ -51,6 +53,14 @@ import type { Payment, RegisteredPayee, Session } from './types';
  *     known event block, see LAST_KNOWN_EVENT_BLOCK_*) plus the recent
  *     10,000-block tail, so lists load in seconds instead of minutes.
  *     Partial results stream to the UI as each chunk lands.
+ *   - The Aevum RPC answers eth_getLogs strictly one call at a time
+ *     (8 concurrent getLogs took ~3 s in a 6 Dec 2026 probe, vs 0.3 s
+ *     for one), so even bounded windows stayed slow: ~150 log calls
+ *     kept the Payees tab loading for ~2 minutes. Scans therefore read
+ *     logs from the block explorer's API instead (one HTTP call returns
+ *     a contract's whole history; CORS allows it), and fall back to the
+ *     bounded RPC scan above if the explorer is unreachable. See
+ *     getLogsFast. The RPC path stays the fallback, never the default.
  *   - Transactions must be LEGACY (type 0): every writeContract call in
  *     the components sets `type: 'legacy'`.
  *
@@ -315,6 +325,75 @@ async function scanWindowsChunked<T>(
   return results.flat();
 }
 
+// --- Explorer log source (fast path for getLogsFast) ----------------------
+// One raw log row as the Blockscout API returns it (hex strings).
+type ExplorerRawLog = {
+  address: string;
+  topics: string[];
+  data: string;
+  blockNumber: string;
+  transactionHash: string;
+  transactionIndex: string;
+  logIndex: string;
+};
+
+/** A decoded log in the shape the list methods consume. */
+type FastLog = {
+  args: Record<string, any>;
+  transactionHash: `0x${string}`;
+  logIndex: number;
+  blockNumber: bigint;
+  address: Address;
+};
+
+/**
+ * Whole-contract log history fetched from the explorer, cached per
+ * address for 15 s so the six list queries on one tab share a single
+ * fetch each. The 30 s refetch interval always outlives the cache, so
+ * Refresh still sees new events.
+ */
+const explorerLogsCache = new Map<string, { at: number; logs: ExplorerRawLog[] }>();
+const EXPLORER_LOGS_CACHE_MS = 15_000;
+/** The explorer caps one page at 1,000 logs; our contracts hold < 30. */
+const EXPLORER_LOGS_PAGE_SIZE = 1000;
+
+function argEquals(decoded: unknown, wanted: unknown): boolean {
+  if (typeof wanted === 'bigint' || typeof decoded === 'bigint') {
+    try {
+      return BigInt(String(decoded)) === BigInt(String(wanted));
+    } catch {
+      return false;
+    }
+  }
+  if (
+    typeof wanted === 'string' &&
+    typeof decoded === 'string' &&
+    wanted.startsWith('0x') &&
+    decoded.startsWith('0x')
+  ) {
+    return decoded.toLowerCase() === wanted.toLowerCase();
+  }
+  return decoded === wanted;
+}
+
+/** viem's `args` filter, applied locally: an array value means OR. */
+function matchesArgs(
+  decoded: Record<string, unknown>,
+  wanted: Record<string, unknown> | undefined,
+): boolean {
+  if (!wanted) return true;
+  for (const [k, v] of Object.entries(wanted)) {
+    if (v === undefined) continue;
+    const d = decoded[k];
+    if (Array.isArray(v)) {
+      if (!v.some((w) => argEquals(d, w))) return false;
+    } else if (!argEquals(d, v)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class LiveProvider implements VaultDataProvider {
   readonly mode = 'live' as const;
   private client: PublicClient;
@@ -326,6 +405,130 @@ class LiveProvider implements VaultDataProvider {
       chain: aevumTestnet,
       transport: http(cfg.rpcUrl),
     });
+  }
+
+  /**
+   * Whole history of one contract's logs from the block explorer API
+   * (one HTTP call, fromBlock 0 to latest). Our contracts emit fewer
+   * than 30 logs each, far below the API's 1,000-row page. Throws on
+   * any unexpected shape so the caller can fall back to the RPC scan.
+   */
+  private async fetchContractLogs(address: Address): Promise<ExplorerRawLog[]> {
+    const key = address.toLowerCase();
+    const cached = explorerLogsCache.get(key);
+    if (cached && Date.now() - cached.at < EXPLORER_LOGS_CACHE_MS) return cached.logs;
+    const api = `${this.cfg.explorerUrl.replace(/\/$/, '')}/api`;
+    const url =
+      `${api}?module=logs&action=getLogs&address=${address}` +
+      `&fromBlock=0&toBlock=latest&page=1&offset=${EXPLORER_LOGS_PAGE_SIZE}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`explorer logs HTTP ${res.status}`);
+    const json = (await res.json()) as { status: string; message: string; result: unknown };
+    if (Array.isArray(json.result)) {
+      if (json.result.length >= EXPLORER_LOGS_PAGE_SIZE) {
+        throw new Error('explorer logs page full — use the RPC scan');
+      }
+      const logs = json.result as ExplorerRawLog[];
+      explorerLogsCache.set(key, { at: Date.now(), logs });
+      return logs;
+    }
+    if (json.message === 'No logs found') {
+      explorerLogsCache.set(key, { at: Date.now(), logs: [] });
+      return [];
+    }
+    throw new Error(`explorer logs: ${json.message ?? json.status}`);
+  }
+
+  /**
+   * Drop-in replacement for `client.getLogs` with the same event +
+   * args filtering. Fast path: decode the contract's whole explorer
+   * history locally (one cached HTTP call per contract per load).
+   * Fallback: the bounded RPC scan for this window, exactly as
+   * before — so an explorer outage degrades to slow, never to wrong.
+   * Logs whose topic 0 is a different event on the same contract are
+   * skipped, never decoded as the requested event.
+   */
+  private async getLogsFast(opts: {
+    address: Address;
+    event: AbiEvent;
+    args?: Record<string, unknown>;
+    fromBlock: bigint;
+    toBlock: bigint;
+  }): Promise<FastLog[]> {
+    try {
+      const raw = await this.fetchContractLogs(opts.address);
+      const out: FastLog[] = [];
+      for (const l of raw) {
+        const blockNumber = BigInt(l.blockNumber);
+        if (blockNumber < opts.fromBlock || blockNumber > opts.toBlock) continue;
+        let decoded: { args: Record<string, any> };
+        try {
+          decoded = decodeEventLog({
+            abi: [opts.event],
+            data: l.data as `0x${string}`,
+            topics: l.topics as [`0x${string}`, ...`0x${string}`[]],
+          });
+        } catch {
+          continue;
+        }
+        if (!matchesArgs(decoded.args, opts.args)) continue;
+        out.push({
+          args: decoded.args,
+          transactionHash: l.transactionHash as `0x${string}`,
+          logIndex: parseInt(l.logIndex, 16),
+          blockNumber,
+          address: opts.address,
+        });
+      }
+      return out;
+    } catch {
+      const logs = await this.client.getLogs({
+        address: opts.address,
+        event: opts.event,
+        args: opts.args as never,
+        fromBlock: opts.fromBlock,
+        toBlock: opts.toBlock,
+      });
+      return logs.map((l) => ({
+        args: l.args as Record<string, any>,
+        transactionHash: l.transactionHash,
+        logIndex: l.logIndex,
+        blockNumber: l.blockNumber,
+        address: l.address,
+      }));
+    }
+  }
+
+  /**
+   * Session ids for an owner on any vault, without per-session
+   * enrichment. Payment scans only need the ids (to filter
+   * PaymentExecuted), so they must not pay for a full session re-scan
+   * — that duplication used to double the enrichment calls on every
+   * payments query.
+   */
+  private async listSessionIds(
+    vault: Address,
+    event: AbiEvent,
+    fromBlock: bigint | undefined,
+    lastKnownBlock: bigint,
+    owner: Address,
+  ): Promise<bigint[]> {
+    const latest = await this.client.getBlockNumber();
+    const windows = scanWindows(fromBlock, lastKnownBlock, latest);
+    const ids = new Set<string>();
+    await scanWindowsChunked(
+      windows,
+      (f, t) =>
+        this.getLogsFast({ address: vault, event, args: { owner }, fromBlock: f, toBlock: t }),
+      (l) => `${l.transactionHash}:${l.logIndex}`,
+      async (batch) => {
+        for (const l of batch) {
+          const id = l.args.sessionId as bigint | undefined;
+          if (id !== undefined) ids.add(id.toString());
+        }
+      },
+    );
+    return [...ids].map((s) => BigInt(s));
   }
 
   async getVaultBalance(owner: Address): Promise<bigint> {
@@ -372,7 +575,7 @@ class LiveProvider implements VaultDataProvider {
     await scanWindowsChunked(
       windows,
       (f, t) =>
-        this.client.getLogs({
+        this.getLogsFast({
           address: this.cfg.vaultAddress,
           event: parseAbiItem(
             'event SessionCreated(uint256 indexed sessionId, address indexed owner, address indexed sessionKey, uint256 perTxLimit, uint256 dailyLimit, uint64 expiry)',
@@ -429,10 +632,18 @@ class LiveProvider implements VaultDataProvider {
 
   async listPayments(owner: Address, onProgress?: ProgressCallback<Payment>): Promise<Payment[]> {
     // Discover the owner's session ids first, then filter PaymentExecuted
-    // by those ids (avoids showing other users' payments).
-    const sessions = await this.listSessions(owner);
-    if (sessions.length === 0) return [];
-    const ids = sessions.map((s) => s.id);
+    // by those ids (avoids showing other users' payments). Only the ids
+    // are needed — not the enriched sessions (see listSessionIds).
+    const ids = await this.listSessionIds(
+      this.cfg.vaultAddress,
+      parseAbiItem(
+        'event SessionCreated(uint256 indexed sessionId, address indexed owner, address indexed sessionKey, uint256 perTxLimit, uint256 dailyLimit, uint64 expiry)',
+      ),
+      this.cfg.deploymentBlock,
+      LAST_KNOWN_EVENT_BLOCK_V1,
+      owner,
+    );
+    if (ids.length === 0) return [];
     const latest = await this.client.getBlockNumber();
     const windows = scanWindows(
       this.cfg.deploymentBlock,
@@ -448,7 +659,7 @@ class LiveProvider implements VaultDataProvider {
     await scanWindowsChunked(
       windows,
       (f, t) =>
-        this.client.getLogs({
+        this.getLogsFast({
           address: this.cfg.vaultAddress,
           event: parseAbiItem(
             'event PaymentExecuted(uint256 indexed sessionId, address indexed payee, uint256 amount, uint256 timestamp)',
@@ -602,7 +813,7 @@ class LiveProvider implements VaultDataProvider {
       windows,
       async (f, t) => {
         const [registered, updated, removed] = await Promise.all([
-          this.client.getLogs({
+          this.getLogsFast({
             address: registry,
             event: parseAbiItem(
               'event PayeeRegistered(address indexed owner, address indexed payee, string name)',
@@ -611,7 +822,7 @@ class LiveProvider implements VaultDataProvider {
             fromBlock: f,
             toBlock: t,
           }),
-          this.client.getLogs({
+          this.getLogsFast({
             address: registry,
             event: parseAbiItem(
               'event PayeeUpdated(address indexed owner, address indexed payee, string oldName, string newName)',
@@ -620,7 +831,7 @@ class LiveProvider implements VaultDataProvider {
             fromBlock: f,
             toBlock: t,
           }),
-          this.client.getLogs({
+          this.getLogsFast({
             address: registry,
             event: parseAbiItem(
               'event PayeeRemoved(address indexed owner, address indexed payee, string oldName)',
@@ -721,7 +932,7 @@ class LiveProvider implements VaultDataProvider {
     await scanWindowsChunked(
       windows,
       (f, t) =>
-        this.client.getLogs({
+        this.getLogsFast({
           address: vault,
           event: parseAbiItem(
             'event SessionCreated(uint256 indexed sessionId, address indexed owner, address indexed sessionKey, uint256 perTxLimit, uint256 dailyLimit, uint256 perPayeeCap, uint64 expiry)',
@@ -843,9 +1054,18 @@ class LiveProvider implements VaultDataProvider {
     version: 2 | 3,
     onProgress?: ProgressCallback<Payment>,
   ): Promise<Payment[]> {
-    const sessions = await this.listCoPVaultSessions(vault, registry, fromBlock, lastKnownBlock, owner, version);
-    if (sessions.length === 0) return [];
-    const ids = sessions.map((s) => s.id);
+    // Only the session ids are needed to filter PaymentExecuted — not
+    // the enriched sessions (see listSessionIds).
+    const ids = await this.listSessionIds(
+      vault,
+      parseAbiItem(
+        'event SessionCreated(uint256 indexed sessionId, address indexed owner, address indexed sessionKey, uint256 perTxLimit, uint256 dailyLimit, uint256 perPayeeCap, uint64 expiry)',
+      ),
+      fromBlock,
+      lastKnownBlock,
+      owner,
+    );
+    if (ids.length === 0) return [];
     const latest = await this.client.getBlockNumber();
     const windows = scanWindows(fromBlock, lastKnownBlock, latest);
     const payments: Payment[] = [];
@@ -857,7 +1077,7 @@ class LiveProvider implements VaultDataProvider {
     await scanWindowsChunked(
       windows,
       (f, t) =>
-        this.client.getLogs({
+        this.getLogsFast({
           address: vault,
           event: parseAbiItem(
             'event PaymentExecuted(uint256 indexed sessionId, address indexed payee, uint256 amount, uint256 timestamp)',
